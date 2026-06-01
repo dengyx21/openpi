@@ -1,3 +1,4 @@
+import json
 from collections.abc import Iterator, Sequence
 import logging
 import multiprocessing
@@ -13,6 +14,7 @@ import torch
 
 import openpi.models.model as _model
 import openpi.training.config as _config
+from openpi.shared import download as _download
 from openpi.training.droid_rlds_dataset import DroidRldsDataset
 import openpi.transforms as _transforms
 
@@ -163,6 +165,47 @@ class FakeDataset(Dataset):
 #         return len(self._indices)
 
 
+class FilteredLeRobotDataset:
+    """Wraps a LeRobotDataset and exposes only frames within keep ranges from a JSON filter dict.
+
+    The JSON format is: {"<episode_index>": [[start, end], ...], ...}
+    where episode_index is the integer episode index and ranges are local frame indices
+    within that episode.
+    """
+
+    def __init__(self, source: lerobot_dataset.LeRobotDataset, filter_dict_path: str):
+        self.source = source
+        filter_path = _download.maybe_download(filter_dict_path)
+        with open(filter_path) as f:
+            filter_dict = json.load(f)
+
+        ep_data_index = source.episode_data_index
+        hf_dataset = source.hf_dataset
+
+        # Build flat list of valid global frame indices
+        self._valid_indices = []
+        for ep_pos in range(len(ep_data_index["from"])):
+            start_idx = ep_data_index["from"][ep_pos].item()
+            episode_index = int(hf_dataset["episode_index"][start_idx].item())
+            ranges = filter_dict.get(str(episode_index))
+            if ranges is None:
+                continue
+            for r_start, r_end in ranges:
+                for local_idx in range(r_start, r_end):
+                    self._valid_indices.append(start_idx + local_idx)
+
+        logging.info(
+            f"FilteredLeRobotDataset: {len(self._valid_indices):,} / {len(source):,} frames "
+            f"({len(self._valid_indices) / len(source) * 100:.1f}%) retained from filter."
+        )
+
+    def __len__(self) -> int:
+        return len(self._valid_indices)
+
+    def __getitem__(self, idx) -> dict:
+        return self.source[self._valid_indices[idx]]
+
+
 def create_torch_dataset(
     data_config: _config.DataConfig, action_horizon: int, model_config: _model.BaseModelConfig
 ) -> Dataset:
@@ -180,6 +223,9 @@ def create_torch_dataset(
             key: [t / dataset_meta.fps for t in range(action_horizon)] for key in data_config.action_sequence_keys
         },
     )
+
+    if data_config.filter_dict_path is not None:
+        dataset = FilteredLeRobotDataset(dataset, data_config.filter_dict_path)
 
     if data_config.prompt_from_task:
         dataset = TransformedDataset(dataset, [_transforms.PromptFromLeRobotTask(dataset_meta.tasks)])

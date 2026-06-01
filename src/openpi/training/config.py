@@ -94,6 +94,9 @@ class DataConfig:
     rlds_data_dir: str | None = None
     # Action space for DROID dataset.
     action_space: droid_rlds_dataset.DroidActionSpace | None = None
+    # Path to a JSON file mapping episode indices to non-idle frame ranges.
+    # Used by LeRobot-based datasets. See scripts/compute_lerobot_nonidle_ranges.py.
+    filter_dict_path: str | None = None
     # List of datasets to sample from: name, version, weight, and optionally filter_dict_path
     datasets: Sequence[droid_rlds_dataset.RLDSDataset] = ()
 
@@ -253,6 +256,8 @@ class LeRobotAlohaDataConfig(DataConfigFactory):
     )
     # Action keys that will be used to read the action sequence from the dataset.
     action_sequence_keys: Sequence[str] = ("action",)
+    # Path to a JSON file mapping episode indices to non-idle frame ranges.
+    filter_dict_path: str | None = None
 
     @override
     def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
@@ -275,6 +280,7 @@ class LeRobotAlohaDataConfig(DataConfigFactory):
             data_transforms=data_transforms,
             model_transforms=model_transforms,
             action_sequence_keys=self.action_sequence_keys,
+            filter_dict_path=self.filter_dict_path,
         )
 
 
@@ -430,6 +436,8 @@ class LeRobotDROIDDataConfig(DataConfigFactory):
     To convert your custom DROID dataset (<10s of hours) to LeRobot format, see examples/droid/convert_droid_data_to_lerobot.py
     """
 
+    filter_dict_path: str | None = None
+
     @override
     def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
         repack_transform = _transforms.Group(
@@ -459,6 +467,7 @@ class LeRobotDROIDDataConfig(DataConfigFactory):
             repack_transforms=repack_transform,
             data_transforms=data_transforms,
             model_transforms=model_transforms,
+            filter_dict_path=self.filter_dict_path,
         )
 
 
@@ -524,6 +533,9 @@ class TrainConfig:
 
     # If true, will enable wandb logging.
     wandb_enabled: bool = True
+
+    # If true, only the main camera (cam_high) is used for training, wrist cameras are excluded.
+    main_cam_only: bool = False
 
     # Used to pass metadata to the policy server.
     policy_metadata: dict[str, Any] | None = None
@@ -946,7 +958,7 @@ _CONFIGS = [
         # ---- 数据配置 ----
         data=LeRobotAlohaDataConfig(
             # LeRobot 数据集 ID，本地缓存路径 ~/.cache/huggingface/lerobot/<repo_id>
-            repo_id="dyx/clothes",
+            repo_id="dyx/cube_30Hz",
 
             # 预训练 assets：包含归一化统计量等。asset_id="trossen" 适配 trossen 关节。
             # assets=AssetsConfig(
@@ -955,11 +967,11 @@ _CONFIGS = [
             # ),
             assets=AssetsConfig(
                 assets_dir="/home/dyx/project/openpi/assets/pi05_clothes",
-                asset_id="dyx/clothes",
+                asset_id="dyx/cube_main_camera",
             ),
 
             # 默认任务提示词。数据中无 "prompt" 字段时，训练和推理都使用此文本。
-            default_prompt="fold the clothes",
+            default_prompt="move the cube from top right to bottom left of the black area",
 
             # use_delta_joint_actions=True: 关节动作转为相对于当前状态的增量（Delta），
             # 夹爪保持绝对值。Pi0 预训练使用 Delta 动作，设为 True 与预训练一致。
@@ -969,6 +981,8 @@ _CONFIGS = [
             # （关节翻转 + 夹爪弧度转换）。使用标准 ALOHA 数据必须设为 True。
             adapt_to_pi=True,
 
+            # 非静止帧过滤：跳过连续静止 >= 7 帧、非静止 < 16 帧的片段
+            filter_dict_path="assets/cube_nonidle_ranges_30Hz.json",
 
             # 字段重映射：将 LeRobot 数据集字段名映射到 policy 内部期望的字段名。
             # 你的数据有 cam_high、cam_left_wrist、cam_right_wrist 三个相机（无 cam_low）。
@@ -1053,9 +1067,9 @@ _CONFIGS = [
         # decay_steps=44_000: 总步数 - warmup，后期学习率降到 decay_lr。
         # decay_lr=1e-6: 接近 0，帮助后期精细收敛。
         lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=1_000,
+            warmup_steps=600,
             peak_lr=5e-5,
-            decay_steps=29_000,
+            decay_steps=2_400,
             decay_lr=1e-5,
         ),
 
@@ -1084,6 +1098,83 @@ _CONFIGS = [
         seed=42,
 
         # 数据加载子进程数。设大点加快数据加载，但占更多 CPU 和内存。
+        num_workers=4,
+    ),
+    #
+    # Fine-tuning config for custom clothes dataset (ALOHA platform) — main camera only.
+    # Same as pi05_clothes but excludes wrist cameras (cam_left_wrist, cam_right_wrist).
+    #
+    TrainConfig(
+        name="pi05_clothes_main_cam",
+
+        # ---- 模型配置 ----
+        model=pi0_config.Pi0Config(pi05=True, action_horizon=16, discrete_state_input=False),
+
+        # ---- 数据配置 ----
+        data=LeRobotAlohaDataConfig(
+            repo_id="dyx/cube_10Hz",
+
+            assets=AssetsConfig(
+                assets_dir="/home/dyx/project/openpi/assets/pi05_clothes",
+                asset_id="dyx/cube_10Hz",
+            ),
+
+            default_prompt="move the cube from top right to bottom left of the black area",
+
+            use_delta_joint_actions=True,
+            adapt_to_pi=True,
+
+            filter_dict_path="assets/cube_nonidle_ranges_10Hz.json",
+
+            # 只使用主相机 cam_high，不包含腕部相机
+            repack_transforms=_transforms.Group(
+                inputs=[
+                    _transforms.RepackTransform(
+                        {
+                            "images": {
+                                "cam_high": "observation.images.cam_high",
+                            },
+                            "state": "observation.state",
+                            "actions": "action",
+                        }
+                    )
+                ]
+            ),
+        ),
+
+        pytorch_weight_path="/home/dyx/ocean/huggingface_cache/hub/models--lerobot--pi05_base/snapshots/9e55186ad36e66b95cda57bc47818d9e6237ae30",
+
+        pytorch_training_precision="bfloat16",
+
+        num_train_steps=30_000,
+
+        batch_size=128,
+
+        fsdp_devices=1,
+
+        main_cam_only=True,
+
+        # ---- 学习率调度 ----
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=600,
+            peak_lr=5e-5,
+            decay_steps=2_400,
+            decay_lr=1e-5,
+        ),
+
+        # ---- 优化器 ----
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+
+        # ---- EMA ----
+        ema_decay=0.999,
+
+        # ---- 日志与保存 ----
+        wandb_enabled=True,
+        save_interval=2_000,
+        keep_period=5_000,
+
+        # ---- 其他 ----
+        seed=42,
         num_workers=4,
     ),
     #
