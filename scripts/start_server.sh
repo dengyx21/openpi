@@ -1,0 +1,1 @@
+uv run scripts/serve_policy.py   --env ALOHA   --default_prompt "fold the clothes"   policy:checkpoint   --policy.config pi05_clothes   --policy.dir /home/agilex/checkpoints/cube_exp3/3000

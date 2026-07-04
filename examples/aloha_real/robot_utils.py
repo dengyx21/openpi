@@ -20,7 +20,7 @@ class ImageRecorder:
     def __init__(self, init_node=True, is_debug=False):
         self.is_debug = is_debug
         self.bridge = CvBridge()
-        self.camera_names = ["cam_high", "cam_low", "cam_left_wrist", "cam_right_wrist"]
+        self.camera_names = ["cam_high", "cam_left_wrist", "cam_right_wrist"]
 
         if init_node:
             rospy.init_node("image_recorder", anonymous=True)
